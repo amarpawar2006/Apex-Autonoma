@@ -4,6 +4,22 @@ import { User, Company, Membership, ApprovalRequest, AuthSessionResponse, UserRo
 import { StagedFileInspection, ImportUserChoice } from '../types/import';
 import { DbKnowledgeSourceRow, DbCompanyKnowledgeRow, DbContactRow, DbAudienceListRow, DbCampaignContextSourceRow } from '../types/database';
 
+async function companyAiRequest(url: string, init: RequestInit, ms: number, fallback: string) {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), ms);
+  try {
+    const res = await fetch(url, { ...init, signal: controller.signal });
+    const json = await res.json().catch(() => null);
+    if (!res.ok || !json?.success) throw new Error(json?.message || json?.error || fallback);
+    return json;
+  } catch (error) {
+    if (controller.signal.aborted) throw new Error(fallback);
+    throw error;
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
 const STORAGE_KEY_CAMPAIGNS = 'apex_autonoma_campaigns_v2';
 const STORAGE_KEY_ASSETS = 'apex_autonoma_assets_v2';
 const STORAGE_KEY_ACTIVE_CAMPAIGN = 'apex_autonoma_active_campaign_filter';
@@ -1314,14 +1330,11 @@ class AutonomaDataService {
     offerings?: string;
     audience?: string;
   }): Promise<{ original: string; improved: string }> {
-    const res = await fetch('/api/company/improve-description', {
+    return companyAiRequest('/api/company/improve-description', {
       method: 'POST',
       headers: this.getAuthHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(params)
-    });
-    const json = await res.json();
-    if (!json.success) throw new Error(json.error || 'Failed to improve company description');
-    return json;
+    }, 18_000, 'Description improvement did not finish. Your existing text is unchanged.');
   }
 
   async analyzeCompanyWebsite(params: {
@@ -1339,15 +1352,13 @@ class AutonomaDataService {
       visualTone?: string;
     };
     message?: string;
+    evidenceOnly?: boolean;
   }> {
-    const res = await fetch('/api/company/analyze-website', {
+    return companyAiRequest('/api/company/analyze-website', {
       method: 'POST',
       headers: this.getAuthHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(params)
-    });
-    const json = await res.json();
-    if (!json.success) throw new Error(json.error || json.message || 'Failed to analyze website');
-    return json;
+    }, 27_000, 'Analysis did not finish. Retry the website or paste your About or Services text.');
   }
 
   async getLatestCampaignGenerationJob(campaignId: string): Promise<any | null> {
