@@ -25,6 +25,7 @@ import { analyzeBrandGuidelinesPdf } from './server/brandPdfService.js';
 import { generateDynamicSchedule } from './server/schedulingEngine.js';
 import { dataImportService } from './server/dataImportService.js';
 import { generateAutonomaBrochurePdf } from './server/autonomaBrochure.js';
+import { analyzeWithModelFallback, evidenceOnlyDraft, fetchWebsiteEvidence } from './server/websiteAnalysis.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -184,73 +185,6 @@ function cleanHtmlToPlainText(html: string): string {
     .replace(/&#39;/g, "'");
   clean = clean.replace(/\s+/g, ' ').trim();
   return clean.slice(0, 15000);
-}
-
-/**
- * Fetches public web page content with SSRF checks, redirect validation, 8s timeout, and 500KB size cap.
- */
-async function fetchSafePublicPage(urlStr: string): Promise<{ success: boolean; text?: string; error?: string }> {
-  const validation = await validateSafePublicUrl(urlStr);
-  if (!validation.valid || !validation.urlObj) {
-    return { success: false, error: validation.error || 'Invalid or prohibited destination URL.' };
-  }
-
-  try {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 8000);
-
-    const res = await fetch(urlStr, {
-      method: 'GET',
-      headers: {
-        'User-Agent': 'AutonomaBot/1.0 (+https://autonoma.ai/bot; Website Context Analyzer)',
-        'Accept': 'text/html,application/xhtml+xml,text/plain;q=0.9'
-      },
-      signal: controller.signal,
-      redirect: 'manual'
-    });
-
-    clearTimeout(timeout);
-
-    // Validate redirect destinations manually against SSRF
-    if ([301, 302, 303, 307, 308].includes(res.status)) {
-      const location = res.headers.get('location');
-      if (!location) {
-        return { success: false, error: `Website returned redirect HTTP ${res.status} without a Location header.` };
-      }
-      const redirectUrl = new URL(location, urlStr).toString();
-      const redirectValidation = await validateSafePublicUrl(redirectUrl);
-      if (!redirectValidation.valid) {
-        return { success: false, error: `Redirect destination rejected: ${redirectValidation.error}` };
-      }
-
-      const redirectRes = await fetch(redirectUrl, {
-        method: 'GET',
-        headers: {
-          'User-Agent': 'AutonomaBot/1.0 (+https://autonoma.ai/bot; Website Context Analyzer)',
-          'Accept': 'text/html,application/xhtml+xml,text/plain;q=0.9'
-        },
-        signal: AbortSignal.timeout(6000)
-      });
-      if (!redirectRes.ok) {
-        return { success: false, error: `Website returned HTTP ${redirectRes.status} (${redirectRes.statusText}) on redirect.` };
-      }
-      const rawText = await redirectRes.text();
-      return { success: true, text: cleanHtmlToPlainText(rawText) };
-    }
-
-    if (!res.ok) {
-      return { success: false, error: `Website returned HTTP error ${res.status} (${res.statusText}).` };
-    }
-
-    const raw = await res.text();
-    const truncated = raw.slice(0, 500000); // 500KB cap
-    return { success: true, text: cleanHtmlToPlainText(truncated) };
-  } catch (err: any) {
-    if (err.name === 'AbortError' || err.name === 'TimeoutError') {
-      return { success: false, error: 'Connection timed out after 8 seconds. The target website took too long to respond.' };
-    }
-    return { success: false, error: err?.message || 'Could not connect to the website.' };
-  }
 }
 
 async function startServer() {
@@ -1953,41 +1887,24 @@ REQUIREMENTS:
   "improved": "The sharpened description."
 }`;
 
-      let response;
-      try {
-        response = await ai.models.generateContent({
-          model: 'gemini-3.8-flash',
+      const parsed = await analyzeWithModelFallback(async (model, abortSignal) => {
+        const response = await ai.models.generateContent({
+          model,
           contents: prompt,
           config: {
+            abortSignal,
             responseMimeType: 'application/json',
             responseSchema: {
               type: Type.OBJECT,
-              properties: {
-                improved: { type: Type.STRING }
-              },
+              properties: { improved: { type: Type.STRING } },
               required: ['improved']
             }
           }
         });
-      } catch {
-        response = await ai.models.generateContent({
-          model: 'gemini-2.5-flash',
-          contents: prompt,
-          config: {
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                improved: { type: Type.STRING }
-              },
-              required: ['improved']
-            }
-          }
-        });
-      }
-
-      const text = response.text || '';
-      const parsed = JSON.parse(text);
+        const result = JSON.parse(response.text || '');
+        if (typeof result?.improved !== 'string' || !result.improved.trim()) throw new Error('Invalid AI response.');
+        return result;
+      });
       res.json({
         success: true,
         original: currentDescription,
@@ -1995,55 +1912,48 @@ REQUIREMENTS:
       });
     } catch (err: any) {
       console.error('[Autonoma] Description improvement failed:', err);
-      if (err?.message?.includes('quota') || err?.message?.includes('resource_exhausted') || err?.status === 429) {
-        const fallbackImproved = `${currentDescription.trim()} Delivering high-impact ${offerings || 'solutions'} tailored specifically for ${audience || 'valued clients'}.`;
-        return res.json({
-          success: true,
-          original: currentDescription,
-          improved: fallbackImproved,
-          rateLimited: true
-        });
-      }
-      res.status(500).json({ success: false, error: err?.message || 'Failed to improve description' });
+      res.status(503).json({ success: false, error: 'AI could not improve the description right now. Your original text is unchanged. Try again or continue editing manually.' });
     }
   });
 
   // AI Website Analysis & Understanding Generator (SSRF-protected)
-  app.post('/api/company/analyze-website', authenticateUser, requireActiveMembership, async (req: Request, res: Response) => {
+  app.post('/api/company/analyze-website', authenticateUser, requireActiveMembership, requireCompanyAdmin, async (req: Request, res: Response) => {
     const activeCompany = (req as any).activeCompany;
     let evidenceText = '';
     let evidenceSource = '';
+    let sourceNotice = '';
     try {
       const apiKey = process.env.GEMINI_API_KEY;
-      if (!apiKey) {
-        return res.status(500).json({ success: false, error: 'MISSING_API_KEY', message: 'GEMINI_API_KEY is not configured.' });
-      }
-
       const { websiteUrl, pastedText } = req.body || {};
+      const url = typeof websiteUrl === 'string' ? websiteUrl.trim() : '';
+      const paste = typeof pastedText === 'string' ? pastedText.trim().slice(0, 15000) : '';
 
-      if (websiteUrl && typeof websiteUrl === 'string' && websiteUrl.trim()) {
-        const fetchResult = await fetchSafePublicPage(websiteUrl.trim());
-        if (!fetchResult.success || !fetchResult.text) {
+      if (url) {
+        const result = await fetchWebsiteEvidence(url, validateSafePublicUrl, cleanHtmlToPlainText);
+        if (result.success) {
+          evidenceText = result.text;
+          evidenceSource = url;
+        } else if (paste) {
+          sourceNotice = `${result.error} Used your pasted text instead.`;
+        } else {
           return res.status(422).json({
             success: false,
             error: 'INACCESSIBLE_WEBSITE',
-            message: `Could not access "${websiteUrl.trim()}": ${fetchResult.error || 'Connection failed'}. You can paste text directly from your website or brochure below for instant analysis.`
+            message: `${result.error} Paste the latest About or Services text to keep going, or retry the website.`
           });
         }
-        evidenceText = fetchResult.text;
-        evidenceSource = websiteUrl.trim();
-      } else if (pastedText && typeof pastedText === 'string' && pastedText.trim()) {
-        evidenceText = pastedText.trim().slice(0, 15000);
+      }
+      if (!evidenceText && paste) {
+        evidenceText = paste;
         evidenceSource = 'Direct text input';
-      } else {
+      }
+      if (!evidenceText) {
         return res.status(400).json({
           success: false,
           error: 'MISSING_INPUT',
-          message: 'Please provide either a valid website URL or pasted business overview text.'
+          message: 'Please provide a public website URL or paste a business overview.'
         });
       }
-
-      const ai = new GoogleGenAI({ apiKey });
       const prompt = `You are the Autonoma Strategic Intelligence Engine. Your task is to analyze the provided raw website or company text and extract a comprehensive, structured understanding of the organization and its visual brand system.
 
 CRITICAL SECURITY AND EVIDENCE RULES:
@@ -2123,29 +2033,36 @@ Generate a JSON object strictly adhering to the schema.`;
         ]
       };
 
-      let response;
+      let parsed;
       try {
-        response = await ai.models.generateContent({
-          model: 'gemini-3.8-flash',
-          contents: prompt,
-          config: {
-            responseMimeType: 'application/json',
-            responseSchema
+        if (!apiKey) throw new Error('AI provider is not configured.');
+        const ai = new GoogleGenAI({ apiKey });
+        parsed = await analyzeWithModelFallback(async (model, abortSignal) => {
+          const response = await ai.models.generateContent({
+            model,
+            contents: prompt,
+            config: {
+              abortSignal,
+              responseMimeType: 'application/json',
+              responseSchema
+            }
+          });
+          const result = JSON.parse(response.text || '');
+          if (typeof result?.organizationAndOffering !== 'string' || !result.organizationAndOffering.trim()) {
+            throw new Error('Invalid AI website analysis response.');
           }
+          return result;
         });
-      } catch {
-        response = await ai.models.generateContent({
-          model: 'gemini-2.5-flash',
-          contents: prompt,
-          config: {
-            responseMimeType: 'application/json',
-            responseSchema
-          }
+      } catch (error) {
+        console.warn('[Autonoma] AI website synthesis unavailable:', error instanceof Error ? error.name : 'unknown');
+        const profile = autonomaDb.getCompany(activeCompany.companyId)?.profile;
+        return res.json({
+          success: true,
+          summary: evidenceOnlyDraft(evidenceText, evidenceSource, (profile?.confirmedContext?.version || 0) + 1),
+          evidenceOnly: true,
+          message: [sourceNotice, 'AI analysis did not complete. A raw source excerpt is ready to review; your saved company profile was not changed.'].filter(Boolean).join(' '),
         });
       }
-
-      const text = response.text || '';
-      const parsed = JSON.parse(text);
 
       const existingCompany = autonomaDb.getCompany(activeCompany.companyId);
       const existingProfile: CompanyProfile = existingCompany?.profile || {
@@ -2169,7 +2086,7 @@ Generate a JSON object strictly adhering to the schema.`;
         positioning: parsed.positioning || parsed.inferredProfile?.positioning || '',
         geography: parsed.geography || parsed.inferredProfile?.geography || '',
         assumptions: Array.isArray(parsed.assumptions) ? parsed.assumptions : [],
-        sourceUrls: Array.isArray(parsed.sourceUrls) ? parsed.sourceUrls : [evidenceSource],
+        sourceUrls: [evidenceSource],
         version: nextVersion,
         isActive: false
       };
@@ -2261,55 +2178,12 @@ Generate a JSON object strictly adhering to the schema.`;
         inferredProfile,
         profile: mergedProfile,
         company: updatedCompany,
-        brandSuggestions
+        brandSuggestions,
+        message: sourceNotice || undefined,
       });
-    } catch (err: any) {
-      console.error('[Autonoma] Website analysis failed:', err);
-      if (err?.message?.includes('quota') || err?.message?.includes('resource_exhausted') || err?.status === 429) {
-        const words = evidenceText.split(/\s+/).slice(0, 40).join(' ');
-        const fallbackSummary: CompanyUnderstoodSummary = {
-          organizationAndOffering: words || `${activeCompany.name} core services and operations`,
-          audience: 'Identified community members, clients, and partners',
-          goals: 'Drive inquiries, engagement, and registrations',
-          voice: 'Authoritative, grounded, and clear',
-          cta: 'Visit website or contact directly for inquiries',
-          constraints: 'Avoid exaggerated or unverified promotional claims',
-          positioning: `${activeCompany.name} regional leader`,
-          geography: 'India & Regional Markets',
-          assumptions: ['[Assumption] Extracted from raw evidence text due to temporary API quota rate-limit.'],
-          sourceUrls: [evidenceSource],
-          version: 1,
-          isActive: false
-        };
-        const fallbackInferred = {
-          companyName: activeCompany.name,
-          organizationType: 'business' as const,
-          description: fallbackSummary.organizationAndOffering,
-          offerings: fallbackSummary.organizationAndOffering,
-          audience: fallbackSummary.audience,
-          geography: 'India & Regional Markets',
-          positioning: `${activeCompany.name} regional leader`,
-          primaryGoal: fallbackSummary.goals,
-          brandVoice: fallbackSummary.voice,
-          claimsAvoid: fallbackSummary.constraints,
-          preferredCta: fallbackSummary.cta
-        };
-        const fallbackSuggestions = {
-          primaryColor: '#0A0B0E',
-          secondaryColor: '#FF4500',
-          headingFont: 'Inter',
-          visualTone: 'Grounded, high contrast, clean industrial'
-        };
-        return res.json({
-          success: true,
-          summary: fallbackSummary,
-          inferredProfile: fallbackInferred,
-          brandSuggestions: fallbackSuggestions,
-          rateLimited: true,
-          message: 'AI quota is currently rate-limited; baseline evidence extracted for review.'
-        });
-      }
-      res.status(500).json({ success: false, error: err?.message || 'Failed to analyze website' });
+    } catch (err) {
+      console.error('[Autonoma] Website analysis failed:', err instanceof Error ? err.name : 'unknown');
+      res.status(500).json({ success: false, message: 'Could not save the company analysis. Please try again.' });
     }
   });
 

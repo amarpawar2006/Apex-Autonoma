@@ -13,6 +13,7 @@ import {
   User, 
   ShieldAlert,
   Sparkles,
+  Loader2,
   Globe,
   RotateCcw,
   Check,
@@ -40,6 +41,7 @@ import {
 } from '../../types/auth';
 import { autonomaDataService } from '../../services/autonomaDataService';
 import { CompanyDataKnowledgeView } from './CompanyDataKnowledgeView';
+import { useSlowOperation } from '../../hooks/useSlowOperation';
 
 const displayValue = (value: unknown, fallback = ''): string => {
   if (value === null || value === undefined || value === '') return fallback;
@@ -157,6 +159,10 @@ export const CompanyManagementModal: React.FC<CompanyManagementModalProps> = ({
   const [pastedTextInput, setPastedTextInput] = useState('');
   const [isAnalyzingWebsite, setIsAnalyzingWebsite] = useState(false);
   const [analysisError, setAnalysisError] = useState<string | null>(null);
+  const [analysisNotice, setAnalysisNotice] = useState('');
+  const [evidenceExcerpt, setEvidenceExcerpt] = useState('');
+  const websiteAnalysisSlow = useSlowOperation(isAnalyzingWebsite);
+  const descriptionImprovementSlow = useSlowOperation(isImprovingDesc);
 
   // Understood Summary State
   const [summaryState, setSummaryState] = useState<CompanyUnderstoodSummary>({
@@ -392,6 +398,7 @@ export const CompanyManagementModal: React.FC<CompanyManagementModalProps> = ({
     }
     setIsImprovingDesc(true);
     setDescImproveError(null);
+    setDescPreview(null);
     try {
       const res = await autonomaDataService.improveCompanyDescription({
         currentDescription: description.trim(),
@@ -424,6 +431,10 @@ export const CompanyManagementModal: React.FC<CompanyManagementModalProps> = ({
   // AI-Assisted Website / Text Analysis
   const handleAnalyzeWebsite = async () => {
     setAnalysisError(null);
+    setAnalysisNotice('');
+    setEvidenceExcerpt('');
+    setAutoFilledFieldsCount(0);
+    setSuccess(null);
     const url = websiteUrlInput.trim();
     const paste = pastedTextInput.trim();
 
@@ -440,10 +451,16 @@ export const CompanyManagementModal: React.FC<CompanyManagementModalProps> = ({
     try {
       const res = await autonomaDataService.analyzeCompanyWebsite({
         websiteUrl: analysisInputMode === 'url' ? url : undefined,
-        pastedText: analysisInputMode === 'paste' ? paste : undefined
+        pastedText: paste || undefined
       });
 
+      if (res?.evidenceOnly) {
+        setAnalysisNotice(res.message || 'Only a raw source excerpt is available. The saved profile is unchanged.');
+        setEvidenceExcerpt(res.summary.organizationAndOffering);
+        return;
+      }
       if (res?.summary) {
+        if (res.message) setAnalysisNotice(res.message);
         setSummaryState(normalizeSummary(res.summary) || summaryState);
 
         // The website analysis endpoint now persists the normalized company profile.
@@ -558,10 +575,11 @@ export const CompanyManagementModal: React.FC<CompanyManagementModalProps> = ({
           }).filter(Boolean).length;
         }
         setAutoFilledFieldsCount(filledCount);
+        const analysisLabel = res.message || analysisInputMode === 'paste' ? 'Business text analyzed' : 'Website analyzed';
         setSuccess(
           filledCount > 0
-            ? `Website analyzed! Autonoma suggested and filled ${filledCount} missing company profile fields while preserving your existing data. Review and confirm below.`
-            : 'Website analyzed! Autonoma strategic company context generated. Existing user data was preserved.'
+            ? `${analysisLabel}! Autonoma suggested and filled ${filledCount} missing company profile fields while preserving your existing data. Review and confirm below.`
+            : `${analysisLabel}! Autonoma strategic company context generated. Existing user data was preserved.`
         );
       }
     } catch (err: any) {
@@ -826,6 +844,7 @@ export const CompanyManagementModal: React.FC<CompanyManagementModalProps> = ({
                     <button
                       type="button"
                       onClick={() => setAnalysisInputMode('url')}
+                      disabled={isAnalyzingWebsite}
                       className={`px-2.5 py-1 rounded-lg ${
                         analysisInputMode === 'url' ? 'bg-[#FF4500]/20 text-[#FF4500] font-semibold' : 'text-[#86868B]'
                       }`}
@@ -835,6 +854,7 @@ export const CompanyManagementModal: React.FC<CompanyManagementModalProps> = ({
                     <button
                       type="button"
                       onClick={() => setAnalysisInputMode('paste')}
+                      disabled={isAnalyzingWebsite}
                       className={`px-2.5 py-1 rounded-lg ${
                         analysisInputMode === 'paste' ? 'bg-[#FF4500]/20 text-[#FF4500] font-semibold' : 'text-[#86868B]'
                       }`}
@@ -857,10 +877,11 @@ export const CompanyManagementModal: React.FC<CompanyManagementModalProps> = ({
                     <button
                       type="button"
                       onClick={handleAnalyzeWebsite}
+                      aria-busy={isAnalyzingWebsite}
                       disabled={isAnalyzingWebsite || !websiteUrlInput.trim() || !isCompanyAdmin}
                       className="px-4 py-2 bg-[#FF4500] hover:bg-[#EA3E00] text-white text-xs font-semibold rounded-xl transition-all shadow-sm active:scale-95 disabled:opacity-50 shrink-0 flex items-center space-x-1.5"
                     >
-                      <Sparkles className="w-3.5 h-3.5" />
+                      {isAnalyzingWebsite ? <Loader2 aria-hidden="true" className="w-3.5 h-3.5 motion-safe:animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
                       <span>{isAnalyzingWebsite ? 'Analyzing Website…' : 'Analyze Website'}</span>
                     </button>
                   </div>
@@ -878,13 +899,38 @@ export const CompanyManagementModal: React.FC<CompanyManagementModalProps> = ({
                       <button
                         type="button"
                         onClick={handleAnalyzeWebsite}
+                        aria-busy={isAnalyzingWebsite}
                         disabled={isAnalyzingWebsite || !pastedTextInput.trim() || !isCompanyAdmin}
                         className="px-4 py-2 bg-[#FF4500] hover:bg-[#EA3E00] text-white text-xs font-semibold rounded-xl transition-all shadow-sm active:scale-95 disabled:opacity-50 flex items-center space-x-1.5"
                       >
-                        <Sparkles className="w-3.5 h-3.5" />
+                        {isAnalyzingWebsite ? <Loader2 aria-hidden="true" className="w-3.5 h-3.5 motion-safe:animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
                         <span>{isAnalyzingWebsite ? 'Analyzing Text…' : 'Analyze Pasted Text'}</span>
                       </button>
                     </div>
+                  </div>
+                )}
+
+                <p role="status" className="text-xs text-[#6E6E73]">
+                  {isAnalyzingWebsite && (websiteAnalysisSlow
+                    ? 'Taking longer than usual. Hang on, Autonoma is still working.'
+                    : analysisInputMode === 'url' ? 'Reading website content…' : 'Analyzing your pasted business text…')}
+                  {analysisNotice}
+                </p>
+                {evidenceExcerpt && (
+                  <div className="rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs text-amber-950">
+                    <p className="font-semibold">Raw source excerpt · not an AI summary</p>
+                    <p className="my-1">{evidenceExcerpt}</p>
+                    <button
+                      type="button"
+                      className="font-semibold underline"
+                      onClick={() => {
+                        setSummaryState(previous => ({ ...previous, organizationAndOffering: evidenceExcerpt }));
+                        setEvidenceExcerpt('');
+                        setAnalysisNotice('Excerpt copied into the editable summary. Review it before confirming.');
+                      }}
+                    >
+                      Use excerpt in the editable summary
+                    </button>
                   </div>
                 )}
 
@@ -1201,9 +1247,10 @@ export const CompanyManagementModal: React.FC<CompanyManagementModalProps> = ({
                           type="button"
                           onClick={handleImproveDescription}
                           disabled={isImprovingDesc || !description.trim()}
+                          aria-busy={isImprovingDesc}
                           className="text-[11px] text-[#FF4500] hover:text-[#EA3E00] flex items-center space-x-1 transition-colors disabled:opacity-50 font-medium"
                         >
-                          <Sparkles className="w-3 h-3" />
+                          {isImprovingDesc ? <Loader2 aria-hidden="true" className="w-3 h-3 motion-safe:animate-spin" /> : <Sparkles className="w-3 h-3" />}
                           <span>{isImprovingDesc ? 'Improving…' : 'Improve description with AI'}</span>
                         </button>
                       )}
@@ -1220,6 +1267,11 @@ export const CompanyManagementModal: React.FC<CompanyManagementModalProps> = ({
                     className="w-full bg-[#FBFBFD] border border-black/[0.08] rounded-xl p-3 text-xs text-[#1D1D1F] placeholder-[#8E8E93] focus:outline-none focus:border-[#FF4500] disabled:opacity-60"
                   />
 
+                  <p role="status" className="text-xs text-[#6E6E73]">
+                    {isImprovingDesc && (descriptionImprovementSlow
+                      ? 'Taking longer than usual. Hang on, your original description is safe.'
+                      : 'Drafting an improved description…')}
+                  </p>
                   {descImproveError && (
                     <p className="text-[11px] text-amber-400">{descImproveError}</p>
                   )}
